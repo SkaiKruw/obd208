@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>OBD 208</title>
+<style>
+  :root{--bg:#0e1116;--card:#171b22;--line:#262c36;--txt:#e8ebf0;--mut:#8b95a5;--acc:#4da3ff;--ok:#3ecf8e;--warn:#ffb020;--bad:#ff5c5c}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.4 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 12px 40px}
+  h1{font-size:20px;margin:14px 0 4px}
+  .sub{color:var(--mut);font-size:13px;margin-bottom:12px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:12px 0}
+  .card h2{font-size:15px;margin:0 0 10px;color:var(--mut);text-transform:uppercase;letter-spacing:.05em}
+  button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:11px 14px;font-size:15px;font-weight:600;margin:4px 4px 4px 0}
+  button.sec{background:#2a3240}
+  button.danger{background:var(--bad)}
+  button:disabled{opacity:.4}
+  .status{display:flex;align-items:center;gap:8px;font-size:14px}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--bad)}
+  .dot.on{background:var(--ok)}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .g{background:#11151b;border:1px solid var(--line);border-radius:10px;padding:10px}
+  .g .l{font-size:12px;color:var(--mut)}
+  .g .v{font-size:24px;font-weight:700;font-variant-numeric:tabular-nums}
+  .g .u{font-size:13px;color:var(--mut);margin-left:3px}
+  .dtc{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--line);font-family:ui-monospace,Menlo,monospace}
+  .muted{color:var(--mut);font-size:13px}
+  input{width:100%;background:#11151b;border:1px solid var(--line);color:var(--txt);border-radius:10px;padding:11px;font:15px ui-monospace,Menlo,monospace;text-transform:uppercase}
+  pre{background:#0a0c10;border:1px solid var(--line);border-radius:10px;padding:10px;max-height:260px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-all;margin:8px 0 0}
+  .row{display:flex;gap:6px}
+  .row input{flex:1}
+  .confirm{display:none;margin-top:8px;padding:10px;border:1px solid var(--bad);border-radius:10px}
+</style>
+</head>
+<body>
+<h1>OBD 208</h1>
+<div class="sub">Diagnostic ELM327 en Bluetooth basse consommation. À ouvrir dans Bluefy sur iPhone.</div>
+
+<div class="card">
+  <h2>Connexion</h2>
+  <div class="status"><span id="dot" class="dot"></span><span id="st">Déconnecté</span></div>
+  <div style="margin-top:8px">
+    <button id="bConnect">Connecter la prise</button>
+    <button id="bDisc" class="sec" disabled>Déconnecter</button>
+  </div>
+  <div class="muted" id="info"></div>
+</div>
+
+<div class="card">
+  <h2>Codes défaut</h2>
+  <button id="bDtc" disabled>Lire les codes</button>
+  <button id="bClear" class="danger" disabled>Effacer…</button>
+  <div class="confirm" id="conf">
+    Effacer les codes éteint le voyant moteur et remet à zéro les tests de pollution. Fais-le seulement après réparation.<br>
+    <button class="danger" id="bClearOk">Oui, effacer</button><button class="sec" id="bClearNo">Annuler</button>
+  </div>
+  <div id="dtcList" class="muted" style="margin-top:8px">Aucune lecture pour l'instant.</div>
+</div>
+
+<div class="card">
+  <h2>Données en direct</h2>
+  <button id="bLive" disabled>Démarrer</button>
+  <button id="bRec" class="sec" disabled>Enregistrer</button>
+  <button id="bCsv" class="sec" disabled>Exporter CSV</button>
+  <div class="grid" id="gauges" style="margin-top:8px"></div>
+  <div class="muted" id="recInfo"></div>
+</div>
+
+<div class="card">
+  <h2>Terminal</h2>
+  <div class="row"><input id="cmd" placeholder="ex. 010C ou ATRV" autocapitalize="characters" autocomplete="off"><button id="bSend" disabled>Envoyer</button></div>
+  <pre id="log"></pre>
+</div>
+
+<script>
+const SERVICES=[0xfff0,0xffe0,0x18f0,0xffb0,'e7810a71-73ae-499d-8c15-faa9aef0c3f2'];
+const PIDS=[
+  {id:'0C',n:'Régime',u:'tr/min',f:b=>((b[0]*256+b[1])/4).toFixed(0)},
+  {id:'0D',n:'Vitesse',u:'km/h',f:b=>b[0]},
+  {id:'05',n:'Liquide refroid.',u:'°C',f:b=>b[0]-40},
+  {id:'04',n:'Charge moteur',u:'%',f:b=>(b[0]*100/255).toFixed(0)},
+  {id:'0B',n:'Pression admission',u:'kPa',f:b=>b[0]},
+  {id:'0F',n:'Air admission',u:'°C',f:b=>b[0]-40},
+  {id:'10',n:'Débit d\'air',u:'g/s',f:b=>((b[0]*256+b[1])/100).toFixed(1)},
+  {id:'23',n:'Pression rail',u:'bar',f:b=>((b[0]*256+b[1])*10/100).toFixed(0)},
+];
+let dev,wr,noWr=false,buf='',pending=null,queue=Promise.resolve(),isCan=true,live=false,rec=false,rows=[],unsupported=new Set();
+const $=id=>document.getElementById(id);
+const log=t=>{const l=$('log');l.textContent+=t+'\n';l.scrollTop=l.scrollHeight};
+
+function setConn(on,txt){$('dot').classList.toggle('on',on);$('st').textContent=txt;
+  ['bDisc','bDtc','bClear','bLive','bRec','bSend'].forEach(b=>$(b).disabled=!on);$('bConnect').disabled=on}
+
+function onData(e){
+  buf+=new TextDecoder().decode(e.target.value);
+  if(buf.includes('>')&&pending){const r=buf.replace('>','').trim();buf='';const p=pending;pending=null;p(r)}
+}
+function send(cmd,timeout=4000){
+  queue=queue.then(()=>new Promise(res=>{
+    buf='';let done=false;
+    pending=r=>{if(!done){done=true;res(r)}};
+    setTimeout(()=>{if(!done){done=true;pending=null;res('TIMEOUT')}},timeout);
+    const data=new TextEncoder().encode(cmd+'\r');
+    (noWr?wr.writeValueWithoutResponse(data):wr.writeValue(data)).catch(err=>{done=true;pending=null;res('ERR '+err.message)});
+  }));
+  return queue;
+}
+
+async function connect(){
+  if(!navigator.bluetooth){alertBox('Web Bluetooth indisponible. Ouvre cette page dans l\'app Bluefy.');return}
+  try{
+    setConn(false,'Recherche…');
+    dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:SERVICES});
+    dev.addEventListener('gattserverdisconnected',()=>{live=false;setConn(false,'Déconnecté')});
+    const gatt=await dev.gatt.connect();
+    let notif=null;wr=null;
+    for(const s of await gatt.getPrimaryServices()){
+      for(const c of await s.getCharacteristics()){
+        const p=c.properties;
+        if(!notif&&(p.notify||p.indicate))notif=c;
+        if(!wr&&(p.write||p.writeWithoutResponse)){wr=c;noWr=!p.write}
+      }
+      if(notif&&wr)break;
+    }
+    if(!notif||!wr)throw new Error('Caractéristiques ELM327 introuvables');
+    await notif.startNotifications();notif.addEventListener('characteristicvaluechanged',onData);
+    setConn(true,'Initialisation…');
+    for(const c of ['ATZ','ATE0','ATL0','ATS0','ATH0','ATSP0']){log('> '+c);log(await send(c,c==='ATZ'?6000:3000))}
+    log('> 0100');log(await send('0100',10000));
+    const dp=await send('ATDPN');isCan=/[6-9AB]$/i.test(dp.trim());
+    const v=await send('ATRV');
+    $('info').textContent=`${dev.name||'Prise OBD'} · protocole ${dp.trim()} · batterie ${v}`;
+    setConn(true,'Connecté');
+    readVin();
+  }catch(e){setConn(false,'Échec : '+e.message);log('ERREUR '+e.message)}
+}
+
+function clean(r){return r.split(/[\r\n]+/).map(l=>l.trim()).filter(l=>l&&!/^SEARCHING/i.test(l)&&!/^[0-9A-F]{3}$/i.test(l)).map(l=>l.replace(/^[0-9A-F]:/i,'')).join('').replace(/\s/g,'').toUpperCase()}
+
+async function readVin(){
+  const h=clean(await send('0902',6000));const i=h.indexOf('4902');if(i<0)return;
+  let s=h.slice(i+4);if(isCan)s=s.slice(2);
+  let vin='';for(let k=0;k+1<s.length;k+=2){const c=parseInt(s.substr(k,2),16);if(c>=48&&c<=90)vin+=String.fromCharCode(c)}
+  vin=vin.replace(/4902\d\d/g,'').slice(-17);
+  if(vin.length===17)$('info').textContent+=' · VIN '+vin;
+}
+
+function decodeDtcs(h,mode){
+  const i=h.indexOf(mode);if(i<0)return null;
+  let s=h.slice(i+2);if(isCan)s=s.slice(2);
+  const out=[];
+  for(let k=0;k+3<s.length;k+=4){
+    const w=s.substr(k,4);if(w==='0000')continue;
+    const a=parseInt(w[0],16);
+    out.push('PCBU'[a>>2]+(a&3)+w.slice(1));
+  }
+  return out;
+}
+async function readDtc(){
+  $('dtcList').textContent='Lecture…';
+  const stored=decodeDtcs(clean(await send('03',8000)),'43');
+  const pend=decodeDtcs(clean(await send('07',8000)),'47');
+  const box=$('dtcList');box.innerHTML='';
+  const add=(c,t)=>{const d=document.createElement('div');d.className='dtc';d.innerHTML=`<b>${c}</b><span class="muted">${t}</span>`;box.appendChild(d)};
+  (stored||[]).forEach(c=>add(c,'mémorisé'));(pend||[]).forEach(c=>add(c,'en attente'));
+  if(!box.children.length)box.textContent='Aucun code défaut moteur (OBD standard).';
+}
+async function clearDtc(){$('conf').style.display='none';const r=await send('04',8000);log('> 04');log(r);readDtc()}
+
+function buildGauges(){$('gauges').innerHTML=PIDS.map(p=>`<div class="g"><div class="l">${p.n}</div><span class="v" id="v${p.id}">–</span><span class="u">${p.u}</span></div>`).join('')+`<div class="g"><div class="l">Batterie</div><span class="v" id="vRV">–</span><span class="u">V</span></div>`}
+async function loop(){
+  while(live){
+    const row={t:new Date().toISOString()};
+    for(const p of PIDS){
+      if(!live)break;if(unsupported.has(p.id))continue;
+      const h=clean(await send('01'+p.id,2000));const i=h.indexOf('41'+p.id);
+      if(i<0){if(/NODATA|\?/.test(h)){unsupported.add(p.id);$('v'+p.id).textContent='n/d'}continue}
+      const b=(h.slice(i+4).match(/../g)||[]).map(x=>parseInt(x,16));
+      const val=p.f(b);$('v'+p.id).textContent=val;row[p.n]=val;
+    }
+    const rv=(await send('ATRV',2000)).replace(/[^\d.]/g,'');$('vRV').textContent=rv;row['Batterie V']=rv;
+    if(rec){rows.push(row);$('recInfo').textContent=rows.length+' mesures enregistrées'}
+  }
+}
+function toggleLive(){live=!live;$('bLive').textContent=live?'Arrêter':'Démarrer';if(live)loop()}
+function toggleRec(){rec=!rec;$('bRec').textContent=rec?'Stop enregistrement':'Enregistrer';$('bCsv').disabled=!rows.length&&!rec}
+function exportCsv(){
+  if(!rows.length)return;const keys=[...new Set(rows.flatMap(Object.keys))];
+  const csv=[keys.join(';'),...rows.map(r=>keys.map(k=>r[k]??'').join(';'))].join('\n');
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='obd208_'+Date.now()+'.csv';a.click();
+}
+function alertBox(t){$('st').textContent=t}
+
+$('bConnect').onclick=connect;
+$('bDisc').onclick=()=>{live=false;dev&&dev.gatt.disconnect()};
+$('bDtc').onclick=readDtc;
+$('bClear').onclick=()=>$('conf').style.display='block';
+$('bClearNo').onclick=()=>$('conf').style.display='none';
+$('bClearOk').onclick=clearDtc;
+$('bLive').onclick=toggleLive;$('bRec').onclick=toggleRec;$('bCsv').onclick=exportCsv;
+$('bSend').onclick=async()=>{const c=$('cmd').value.trim().toUpperCase();if(!c)return;log('> '+c);log(await send(c,8000));$('cmd').value=''};
+buildGauges();
+</script>
+</body>
+</html>
